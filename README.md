@@ -1,190 +1,151 @@
 # SecureBot
 
-Autonomous security robot (Senior Design). It maps and explores rooms with a LiDAR, navigates
-saved maps, avoids obstacles, spots people with YOLO11 and uses face recognition to decide
+Autonomous security robot (Senior Design). It maps rooms with a LiDAR, drives laps round saved
+maps while avoiding obstacles, spots people with YOLO11 and uses face recognition to decide
 whether to keep patrolling or hold a security stop.
 
-## How it fits together
+## Hardware
 - **Jetson Orin Nano:** ROS 2 Humble, camera, person detection, face recognition, mapping,
   navigation and the security logic.
-- **ESP32:** drives the motors and reads the two front ultrasonic sensors; it takes commands
-  from the Jetson over USB.
-- **RPLidar A1M8:** 360° scans for mapping, exploring and navigation.
+- **ESP32:** motors, two front ultrasonics, MPU-6050 gyro and accelerometer (heading, tamper
+  detection), INA226 battery monitor and wheel encoders; takes commands from the Jetson over
+  USB (protocol and pins: `firmware/esp32/README.md`).
+- **Battery:** 24 V 3.2 Ah lithium-ion pack (PB240A1, 7 cells in series, 27.8 V when fully
+  charged), measured by the INA226 (36 V max; the INA219's 26 V is too low for this pack). Its
+  R100 shunt reads the current up to ~0.82 A.
+- **RPLidar A1M8:** 360° scans for mapping and localization.
 
 ```
-src/securebot_base/   link between ROS and the ESP32 (motors, ultrasonics)
-src/securebot_ros/    vision, security logic, mapping, exploring, navigation, Rooms window
-firmware/esp32/       ESP32 firmware
-tools/                stand-alone helpers (LiDAR viewer, motor tuning)
-maps/                 saved maps and room names
+src/securebot_base/   ROS <-> ESP32 bridge
+src/securebot_ros/    vision, security logic, mapping, exploring, laps, navigation, web panel
+firmware/esp32/       ESP32 firmware and its tests
+tools/                web panel launcher, re-localization, run recorder, face + SLAM check,
+                      LiDAR viewer, motor tuning
+maps/                 saved maps, room names and no-pass lines
 ```
 
 ## Setup (once)
-Some files are not in git and live on the robot: YOLO weights (`~/SecureBot/yolo11n.pt`), the
-authorized face photos and encodings (`~/yolo/securebot_face_id/`) and the Python venv
-(`~/yolo-env`). Never commit them.
-
 ```bash
-sudo apt install ros-humble-rplidar-ros ros-humble-laser-filters
+sudo apt install ros-humble-rplidar-ros ros-humble-laser-filters ros-humble-slam-toolbox \
+  ros-humble-navigation2
 cd ~/securebot_ws
-vcs import src < deps.repos                  # LiDAR odometry package, built from source
+vcs import src < deps.repos                  # LiDAR odometry, built from source
 source /opt/ros/humble/setup.bash
 colcon build --symlink-install
-```
 
-Python environment for the vision node (install the Jetson torch wheels separately):
+python3 -m venv ~/yolo-env --system-site-packages      # vision venv
+~/yolo-env/bin/pip install -r requirements.txt         # plus NVIDIA's Jetson torch wheels
+```
+Kept on the robot only, never committed: YOLO weights (`~/SecureBot/yolo11n.pt`), face photos
+and encodings (`~/yolo/securebot_face_id/`) and the venv.
+
+## Using the robot (web panel)
+The web panel runs the robot from a phone or laptop: laps round a saved room, mapping new
+rooms, no-pass lines, and enrolling the faces the robot recognizes. The navbar at the top
+switches between the three pages: **Robot**, **Facial recognition manager** and
+**Map manager**. On a phone (screens narrower than 900 px) the navbar folds into the **≡** menu
+at the top left.
+
+### Launching
+Plug in the ESP32 and the LiDAR, then on the robot:
 ```bash
-python3 -m venv ~/yolo-env --system-site-packages
-~/yolo-env/bin/pip install -r requirements.txt
+~/securebot_ws/tools/securebot_panel.sh        # prints the addresses to open
 ```
+Keep that terminal open and open one of the printed addresses, `:8080` included:
+`http://127.0.0.1:8080` on the robot's own screen, `http://<robot-ip>:8080` from a phone or
+laptop on the same network. `0.0.0.0` is not an address to browse to. Ctrl+C in that
+terminal stops the panel and the robot software. `--port <n>` picks another port;
+`--host 127.0.0.1` allows only the robot's own screen (use it on an untrusted network: anyone
+who can open the panel can drive the robot and enroll faces). Don't run robot launches
+from a terminal at the same time.
 
-## Run
-Start every terminal with:
+### Using it
+1. Pick the room in the box at the top.
+2. Press **Start**. If the robot software is off, Start powers it on, waits until the robot has
+   found itself on the map, then starts the laps; the pill at the top shows what it's doing.
+3. Press **Return home** when done (or **Stop** to halt where it is), then **Power off**.
+
+### Robot page
+| Control | What it does |
+|---|---|
+| **Start** | Starts the laps (powering the robot software on for the room first if needed: finds the ESP32's USB port, finds the robot on the map, records the run in `log/laps_runs/`). While mapping a new room: starts exploring. |
+| **Stop** | Stops the robot where it is (also cancels a Start that is still waiting to power on). While mapping: stops and saves the map. |
+| **Swap to camera / map** | Switches the big view between the map and the robot's webcam (not while face photos are being taken or the live face node has the camera). |
+| **Manual re-localize** | Stops the robot and finds where it is on the map again. Use it after moving the robot by hand; keep it still until it finishes. |
+| **Return home** | Stops the laps and drives back to home (the shortest clear way), then stops. |
+| **Face recognition** (switch) | Runs live face recognition alongside the laps or mapping, from the next Power on. The **Faces** line shows what it sees (authorized / unauthorized / scanning, with names). The camera view keeps working: it shows the face node's frames. |
+| **Power off** | Shuts the robot software down (asks first). |
+| **■ STOP** (corner) | Shown while the robot moves: same as **Stop**, always in reach. |
+| **Battery** (header, every page) | The pack's charge while the robot software is on (`—%` with no reading; 27.8 V = 100 %); green, amber at 50 % and under, red when low. The status list shows the %, volts and amps. Click it to set the **return-home voltage** (default 25.9 V). |
+
+**Map view:** the room, the robot, the planned lanes, the path being driven now, home, the
+no-pass lines (black, outlined) and orange boxes where something blocked the robot. Tap a box
+to remove it; scroll or pinch to zoom, drag to pan, **Fit** to see it all.
+**Logs** (under the view): this run's log and the last 30 runs' files (older logs are deleted for good).
+**Alerts** (under the logs): everything worth noting, with its time: tampering and
+unauthorized faces (with a webcam snapshot) and a low battery. Alerts are silent: the newest
+unacknowledged one shows as a red banner on every page.
+
+**Low battery:** decided on the battery's resting voltage (the measured voltage plus the sag
+from the current drawn). When it stays at or under the return-home voltage for 10 s, the robot
+stops its laps or mapping and drives home (the pill says *battery low*, and an alert is
+added), and Start is refused until it is charged. While driving draws more than the sensor
+can read (~0.82 A), the last good voltage is held; after 60 s of that the lower reading is used,
+so the robot goes home early rather than running flat.
+
+**Unauthorized face:** with face recognition on, an unknown person coming into view adds an
+alert with a snapshot (not again for the same person within 60 s).
+
+**Tamper alert:** with the robot software on, lifting or tipping the robot stops the motors at
+once (in the ESP32 itself) and a red banner appears on every page with the time and a webcam
+snapshot (click it to enlarge). The motors stay off and Start is refused until you
+acknowledge the tamper alert; then press Start to carry on. Alerts are kept in `alerts/`
+(newest 100). A pager can be hooked in later (`web_alerts.AlertStore.hooks`).
+
+### Map manager
+Every room as a map preview. Click to select, double-click to see it full screen (**Esc** or
+Back to return).
+
+| Control | What it does |
+|---|---|
+| **Rename** | Renames the room. |
+| **Delete** | Removes the room; its map files and lines move to `maps/deleted/`. |
+| **Add** | Maps a new room: name it, put the robot in the room, press **Start** on the Robot page and it explores on its own while the map grows on screen. **Stop** (or a fully scanned room) saves it as that room. |
+| **Edit** | Highlights the previews; pick one to draw **no-pass lines** on it full screen: drag to draw a line (the robot treats it as a wall), **Move** (or two fingers / right-drag) to pan, **Undo**, **Delete all lines**, **Save**. **Esc** leaves, asking first if lines are unsaved. Saving while the robot runs in that room re-plans with the new lines. |
+
+### Facial recognition manager
+Everyone the robot treats as authorized, with a photo each. Click to select, double-click to
+open their photos. Stop the live face node first: taking photos needs the camera.
+
+| Control | What it does |
+|---|---|
+| **Add person** | Name, number of photos (3–40), **Start capture**: only that person in view, 1–1.5 m away; look at the camera, then turn slowly left, right, up and down until the bar fills. Then tick the photos to keep (flagged ones come unticked with the reason; untick blurry ones too) and **Add ticked photos**, or **Discard all**. |
+| **View captures** | The person's photos: **✕** deletes one, **Retake photos** takes a new set whose kept photos replace the old ones. |
+| **Delete person** | Removes the person (photos kept aside in `captures/`). |
+| **Update face database** | Shown when photos changed: re-encodes everyone so the changes count, backs up the old database and warns about people who look alike. Restart the live face node afterwards. |
+
+### Troubleshooting
+- **"Cannot find the ESP32 USB port":** plug in both the ESP32 and the LiDAR, then retry.
+- **"Robot software started from a terminal is running":** Ctrl+C it there first.
+- **Robot is in the wrong place on the map:** **Manual re-localize** with the robot standing still.
+- **Gyro not found** (`imu not found ... SDA=0` in the log): power-cycle the robot; if it
+  persists, check the MPU-6050 wiring, then **Power off** and **Start** again.
+- **Battery shows `—%` while on:** `power monitor not found` in the log: check the INA226
+  wiring (`firmware/esp32/README.md`). A percentage that looks wrong: check the full voltage
+  (`full_volts` in `config/power.json`, 27.8 V) against a multimeter after a full charge.
+- **Tamper detection "Unavailable":** the accelerometer did not answer at boot (same wiring as
+  the gyro). **Tamper alerts while just driving:** raise `TAMPER_LIFT_G` / `TAMPER_TILT_DEG`
+  in the firmware.
+
+### Testing face recognition and SLAM together
+Turn the **Face recognition** switch on and start laps (or map a room), then beside it:
 ```bash
-source /opt/ros/humble/setup.bash && source ~/securebot_ws/install/setup.bash
+python3 ~/securebot_ws/tools/faces_slam_check.py --minutes 10
 ```
-Run one launch at a time: only one program can talk to the ESP32.
-
-**Explore and map a room**
-```bash
-ros2 launch securebot_ros securebot_explore.launch.py room:="ENGR Hallway"
-```
-Opens RViz, the Explore window and the Rooms window. Press **START**; the robot drives around
-the room by itself, avoiding obstacles, and stops when the room is about 90 % mapped
-(or when you press **STOP**). It keeps going while an opening the robot fits through (end of
-a hallway, a doorway) is still unexplored. With `room:="<name>"` the map is saved and filed
-under that name when it finishes or when you press **STOP** (a room that already exists gets
-the new scan), ready for laps. Without it, save the map from the Rooms window.
-When driving stops showing new floor (less than 1 m² in the last 4 m), it plans a way to the
-nearest unexplored opening, drives there and explores on from it, instead of going over
-scanned parts again. **RETURN HOME** drives the robot back to where **START** was first pressed
-(a path planned on the map so far, shown as a magenta line) and stops it there. No-pass lines can be drawn here too
-(same buttons as in the Laps window): exploring treats them as walls, and they are saved with
-the room's map, so laps keep them; RViz marks that spot with a blue
-1.5 ft **HOME** circle (laps show it too).
-
-**Manage rooms and view saved maps**
-```bash
-ros2 run securebot_ros room_manager
-```
-Lists every saved map. Click one to view it; name, rename or remove rooms; point a room at a
-newer scan; delete old maps; save the map being built right now as a new room; or copy the
-command that navigates on a map. SLAM's live map holds everything scanned since the launch:
-**Clear live map** (also offered after deleting a map) restarts SLAM with an empty map, so a
-deleted scan does not come back with the next save.
-
-**Run laps round a saved room**
-```bash
-ros2 launch securebot_ros securebot_laps.launch.py room:="Kumar's Lab" imu:=true rounds:=1
-```
-Opens RViz and the Laps window; nothing moves until **START**. Lane 1 starts wherever the robot
-is. If the robot was moved by hand, re-localize it first (it must be standing still):
-```bash
-python3 tools/global_localize.py --map maps/<map>.yaml     # --dry-run only prints the match
-```
-or set "2D Pose Estimate" in RViz.
-
-How the laps drive (`laps_node`, `lap_follower`, `coverage_logic`, `lane_logic`):
-- **Plan:** `pattern:=auto` (default) picks between two planners, keeping corridor routes
-  unless they check much less floor than lanes (under 80 %, counting what the LiDAR sees
-  2 m either side of the robot):
-  - `pattern:=corridors` (`route_logic`): lanes follow the corridors. The planner finds
-    each corridor's centre line, cuts door alcoves and corners, and gives each corridor one
-    lane per 2 m of width. A hallway up to ~3.5 m wide is one lane down the middle, end to
-    end, even where the map bends slightly. Side branches are driven first and the longest
-    last, so the robot never drives back along it; dead ends are turned round once. Turns
-    happen only at junctions and dead ends. Picked for hallways.
-  - `pattern:=lanes`: straight parallel lanes, each part of the room along its own long
-    side. Picked for rooms with desks.
-  Lanes are `lane_gap:=2.0` m apart; with straight lanes, missed bits of floor get an extra
-  lane only from `min_pocket:=1.0` m². `pattern:=contour` drives rings in from the walls.
-  Waypoints are at right angles only, on a grid lined up with the building's main walls
-  (the angle within 6 deg that needs the fewest turns). At each waypoint the route either
-  goes straight on (180 deg) or turns 90 deg (or turns back, 180 deg, at a dead end). Every
-  lane has an even number of waypoints; a straight line that would not stay clear of the
-  walls gets a square jog instead.
-  **START** drives the plan RViz shows, if it was made from where the robot stands (no
-  wait for re-planning).
-  RViz shows the plan (blue), the path being driven now (green) and the numbered lane points
-  (black numbers, white dots). The robot slows only before real corners and lane ends, not
-  at the slight bends of a lane that follows a corridor.
-- **Driving:** the robot holds each lane with the gyro and LiDAR odometry (AMCL is blended in
-  slowly, so it does not chase AMCL's jumps in open space). Off the line, it angles back to a
-  point ahead at up to 30 deg instead of going back. Corners of up to 100 deg are driven as
-  rounded curves (0.5 m radius) that ease off as the exit heading nears; sharper ones are
-  turned on the spot (small turns at the gentle 610 PWM, big ones at full power). A small
-  correction (under 30 deg) turns only half the error and the lane hold steers off the rest;
-  the follow-up spins of a big turn finish it. While standing still, the scan is matched
-  against the map to correct the position; a correction over 20 cm or 5 deg needs an 85 %
-  match. It slows to
-  the gentle PWM for the last 8 in before every lane point and before every stop.
-- **Things on the floor:** when something stops the robot for good (too low for the LiDAR and
-  ultrasonics, or it stays in the way), an orange 8 x 8 in box is put on the map for this run
-  only and Nav2 plans round it; the boxes are cleared at the next **START**. A lane is only
-  skipped after every clear way to it has been tried. Back-ups are short (0.5 s).
-- **Remove an orange box:** in RViz select **Publish Point** in the toolbar and click the box.
-- **No-pass lines:** in the Laps window press **Draw no-pass line**, select **Publish Point**
-  in RViz and click the corners of the line; press **Finish line** when done. Lines show as thick
-  black lines and act as walls: the plan stays off them, Nav2 routes round them and the robot
-  stops before them. They belong to the room (saved as `maps/<map>.nopass.json`) and are kept
-  for later runs. **Undo line** / **Clear lines** remove them, or click a line with Publish
-  Point while not drawing. Draw them before **START**: lanes are re-planned at the next start.
-- **RETURN HOME** (Laps window) stops the laps, drives back to where **START** was pressed
-  and stops there. It goes back along the planned lanes, which start at HOME and are known
-  clear on the map. It takes the shortest way, skips side rooms with short clear hops, leaves
-  the lanes straight for HOME, and keeps to right angles on the plan's grid. It uses Nav2's
-  route (round boxes and no-pass lines) only if the robot is off the lanes or on a last try.
-  The way home shows as a magenta line.
-  `home:="x,y"` fixes HOME at a map point instead (e.g. `home:="0,0"`, where the room's
-  exploring started); it shows from launch.
-- **Safety stops:** the run stops with a message if the gyro, LiDAR or ESP32 goes quiet, if
-  Nav2 finds no way to three lanes in a row, or if the robot is boxed in for good.
-
-**Record a run in detail** (beside the laps launch; Ctrl+C to finish):
-```bash
-python3 tools/run_recorder.py --name 20261107_2000
-```
-Writes `log/laps_runs/`:
-- `track_<name>.csv`: map pose, odometry heading and laps state, 20 times a second.
-- `imu_cmd_<name>.csv`: gyro and every motor command.
-- `paths_<name>.jsonl`: each path driven.
-- `events_<name>.log`: every status change.
-
-**Gyro (MPU-6050) not found:** the ESP32 checks the I2C wires at boot and reports e.g.
-`imu not found ... wire check (1 = connected): SDA=0 SCL=1`. A 0 means that wire does not reach
-the MPU-6050 (loose jumper or joint), or that the MPU-6050 is holding SDA low because a
-reset cut it off mid-transfer. Since firmware of 2026-11-07 the ESP32 frees a held bus at
-every boot (`imu bus freed` in the log); if it still says SDA=0, power-cycle, and if that
-does not help either, check the wiring. The gyro is only looked for at boot: restart the
-launch after a fix.
-
-**Navigate a saved map**
-```bash
-ros2 launch securebot_ros securebot_live.launch.py idle_action:=stop
-ros2 launch securebot_ros securebot_nav.launch.py map:=$HOME/securebot_ws/maps/<name>.yaml
-```
-Set a goal with "Nav2 Goal" in RViz. The security logic can still stop the robot.
-
-**Security patrol (camera + face recognition)**
-```bash
-ros2 launch securebot_ros securebot_live.launch.py
-```
-Enroll authorized faces first (`~/yolo-env/bin/python src/securebot_ros/securebot_ros/enroll_faces.py`).
-In the camera window: **S** start, **X** stop, **Q** quit. `enable_motors:=false` tests vision
-without driving.
-
-**Map by hand (keyboard driving)**
-```bash
-ros2 launch securebot_ros securebot_slam.launch.py
-ros2 launch securebot_ros securebot_teleop.launch.py
-ros2 run securebot_ros teleop_keyboard       # w/a/s/d to drive, space to stop, x to quit
-```
-
-**Check the sensors**
-```bash
-ros2 launch securebot_ros securebot_sensors.launch.py   # LiDAR + ultrasonics, robot held still
-python3 tools/lidar_viewer.py                           # LiDAR alone, no ROS
-```
+It records the face frame rate, LiDAR rate, position updates and jumps, errors, CPU / GPU load
+and temperatures every second, and ends with PASS or what failed (saved in `log/faces_slam/`).
+From a terminal instead of the panel: `ros2 launch securebot_ros securebot_laps.launch.py
+room:="<room>" faces:=true`.
 
 ## Contributing
 - Branch from `main` (`feat/<sprint>-<name>`) and open a PR; `main` needs owner review.
